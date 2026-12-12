@@ -35,7 +35,11 @@ $cliArgs = @("compile", "-b", $Fqbn, "--libraries", $libs, "--output-dir", $out,
 $cliArgs += @("--library", (Join-Path $libs "SD"))
 $cliArgs += $sketch
 
+# arduino-cli пишет предупреждение «Недостаточно памяти» в stderr; в Windows PowerShell 5.1 при
+# ErrorActionPreference=Stop это прерывает скрипт, поэтому успех определяем только по коду выхода
+$ErrorActionPreference = "Continue"
 & $cli @cliArgs
+$ErrorActionPreference = "Stop"
 if ($LASTEXITCODE -ne 0) { throw "Сборка не удалась" }
 
 $hex = Join-Path $out "Saber_v2.ino.hex"

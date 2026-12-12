@@ -31,13 +31,27 @@
 // ---------------------------- НАСТРОЙКИ -------------------------------
 #define NUM_LEDS 58         // число МИКРОСХЕМ на ленте
 #define BTN_TIMEOUT 800     // задержка кнопки для удерживания (миллисекунды)
-#define BRIGHTNESS 255       // максимальная яркость ленты (0 - 255)
+#define BRIGHTNESS 255       // максимальная яркость ленты (0 - 255), с ней меч включается
+#define BRIGHT_MIN 25        // минимальная яркость, до которой можно убавить энкодером
+#define BRIGHT_STEP 23       // шаг яркости на один щелчок энкодера (от 25 до 255 - 10 шагов)
 
 #define SWING_TIMEOUT 500   // таймаут между двумя взмахами
 #define SWING_L_THR 150     // порог угловой скорости для взмаха
 #define SWING_THR 300       // порог угловой скорости для сильного взмаха
+#define SWING_RESET_THR 60  // ниже этой угловой скорости взмах считается законченным (~45 град/с)
 #define STRIKE_THR 100      // порог ускорения для распознавания удара
 #define STRIKE_S_THR 200    // порог ускорения для распознавания сильного удара
+#define STRIKE_JERK_THR 60  // порог рывка (изменения вектора ускорения между двумя замерами) для удара:
+                            // при взмахе ускорение растёт плавно, при ударе - скачком (1g ~ 20 единиц)
+#define STRIKE_COOLDOWN 300 // после удара новый удар не распознаётся столько миллисекунд
+#define SENSOR_RADIUS_CM 90 // расстояние от оси взмаха (кисть) до датчика, см. Датчик стоит на конце клинка,
+                            // поэтому взмах даёт большое центростремительное ускорение w^2*R; оно вычитается
+                            // из ускорения перед проверкой удара. Ложные удары при взмахе - увеличить,
+                            // не ловятся удары в движении - уменьшить
+// w^2*R в единицах ACC считается целыми числами как GYR*GYR / CENTRIPETAL_DIV (делитель вычисляется
+// при компиляции). Единица GYR = raw*8/100 при +-2000 град/с (16.4 ед/(град/с)) = 0.762 град/с = 0.013298 рад/с;
+// единица ACC = raw/100 при +-16g (2048 ед/g) = 0.4788 м/с^2
+#define CENTRIPETAL_DIV ((unsigned long)(0.4788 / (0.013298 * 0.013298 * (SENSOR_RADIUS_CM / 100.0))))
 #define FLASH_DELAY 80      // время вспышки при ударе (миллисекунды)
 
 #define BLINK_ALLOW 1       // разрешить мерцание (1 - разрешить, 0 - запретить)
@@ -88,7 +102,10 @@ MPU6050 accelgyro;
 // ------------------------------ ПЕРЕМЕННЫЕ ---------------------------------
 int16_t ax, ay, az;
 int16_t gx, gy, gz;
-unsigned long ACC, GYR, COMPL;
+unsigned long ACC, GYR, COMPL, JERK;
+unsigned long STRIKE_ACC;            // ускорение за вычетом центростремительного (для ударов)
+int16_t prev_ax, prev_ay, prev_az;   // ускорение с предыдущего замера (для рывка)
+unsigned long strike_timer;          // время последнего удара
 int gyroX, gyroY, gyroZ, accelX, accelY, accelZ, freq, freq_f = 20;
 float k = 0.2;
 unsigned long humTimer = -9000, mpuTimer, nowTimer;
@@ -107,6 +124,8 @@ long position  = -999;
 long last_position  = -999;
 long poten_value  = 0;
 long poten_value_mapped  = 0;
+boolean encBrightMode = 0;           // что меняет энкодер: 0 - цвет, 1 - яркость (переключается кнопкой энкодера)
+byte nowBrightness = BRIGHTNESS;     // текущая яркость клинка
 // ------------------------------ ПЕРЕМЕННЫЕ ---------------------------------
 
 // --------------------------------- ЗВУКИ УДАРОВ ----------------------------------
@@ -124,7 +143,7 @@ const char* const strikes[] PROGMEM  = {        // создаём "массив"
   strike1, strike2, strike3, strike4, strike5, strike6, strike7, strike8
 };
 
-int strike_time[8] = {779, 563, 687, 702, 673, 661, 666, 635};
+const int strike_time[8] PROGMEM = {779, 563, 687, 702, 673, 661, 666, 635};
 
 const char strike_s1[] PROGMEM = "SKS1.wav";
 const char strike_s2[] PROGMEM = "SKS2.wav";
@@ -139,7 +158,7 @@ const char* const strikes_short[] PROGMEM = {        // создаём "масс
   strike_s1, strike_s2, strike_s3, strike_s4,
   strike_s5, strike_s6, strike_s7, strike_s8
 };
-int strike_s_time[8] = {270, 167, 186, 250, 252, 255, 250, 238};
+const int strike_s_time[8] PROGMEM = {270, 167, 186, 250, 252, 255, 250, 238};
 
 const char swing1[] PROGMEM = "SWS1.wav";
 const char swing2[] PROGMEM = "SWS2.wav";
@@ -150,7 +169,7 @@ const char swing5[] PROGMEM = "SWS5.wav";
 const char* const swings[] PROGMEM  = {        // создаём "массив" имён (по сути это их адреса)
   swing1, swing2, swing3, swing4, swing5
 };
-int swing_time[8] = {389, 372, 360, 366, 337};
+const int swing_time[5] PROGMEM = {389, 372, 360, 366, 337};
 
 const char swingL1[] PROGMEM = "SWL1.wav";
 const char swingL2[] PROGMEM = "SWL2.wav";
@@ -160,7 +179,7 @@ const char swingL4[] PROGMEM = "SWL4.wav";
 const char* const swings_L[] PROGMEM  = {        // создаём "массив" имён (по сути это их адреса)
   swingL1, swingL2, swingL3, swingL4
 };
-int swing_time_L[8] = {636, 441, 772, 702};
+const int swing_time_L[4] PROGMEM = {636, 441, 772, 702};
 
 char BUFFER[10];
 
@@ -197,7 +216,7 @@ void setup() {
   // инициализация и настройка IMU
   accelgyro.initialize();
   accelgyro.setFullScaleAccelRange(MPU6050_ACCEL_FS_16);
-  accelgyro.setFullScaleGyroRange(MPU6050_GYRO_FS_250);
+  accelgyro.setFullScaleGyroRange(MPU6050_GYRO_FS_2000);  // +-2000 град/с: нужно для расчёта w^2*R
   if (DEBUG) {
     if (accelgyro.testConnection()) Serial.println(F("MPU6050 OK"));
     else Serial.println(F("MPU6050 fail"));
@@ -251,7 +270,7 @@ void setup() {
 
   delay(1000);                         // секунда для отображения заряда акума
   setAll(0, 0, 0);                     // показываем чёрный цвет ленты
-  FastLED.setBrightness(BRIGHTNESS);   // возвращаем яркость
+  FastLED.setBrightness(nowBrightness); // возвращаем яркость
 }
 
 void loop() {
@@ -274,13 +293,28 @@ void btnTick() {
     //if (DEBUG) Serial.println(position);
 
 
+    // режим яркости: щелчок энкодера прибавляет или убавляет яркость (без перехода через край)
+    if (encBrightMode) {
+      int b = nowBrightness;
+      if (last_position > position) b += BRIGHT_STEP;
+      if (last_position < position) b -= BRIGHT_STEP;
+      nowBrightness = constrain(b, BRIGHT_MIN, 255);
+      FastLED.setBrightness(nowBrightness);
+      if (ls_state) FastLED.show();     // сразу показать новую яркость
+      if (DEBUG) Serial.print(F("BRIGHTNESS: "));
+      if (DEBUG) Serial.println(nowBrightness);
+      last_position = position;
+      poten_timer = millis();
+      return;                            // цвет в этом режиме не трогаем
+    }
+
     if (last_position > position) {
       poten_value++;
     }
     if (last_position < position) {
       poten_value--;
     }
-    
+
     if (poten_value < 0) {
       poten_value = 20;
     }
@@ -303,8 +337,7 @@ void btnTick() {
     if (ls_state) {
       setAll(red, green, blue);           // включить цвет    
     }
-    eeprom_flag = 1;                    // разрешить запись выбранного цвета в память  
-    effect_mode = 0;  
+    eeprom_flag = 1;                    // разрешить запись выбранного цвета в память
   }
 
 
@@ -312,21 +345,22 @@ void btnTick() {
   potenBtnState = !digitalRead(POTEN_BTN);    // если кнопка потенциометра нажата
 
 
-  if (potenBtnState && (millis() - poten_btn_timer) > 700) {
-    //poten_btn_flag = 1;
-    
+  // кнопка энкодера переключает, что меняет энкодер: цвет или яркость.
+  // Срабатывает один раз на нажатие (удержание не повторяет), 50 мс - защита от дребезга
+  if (potenBtnState && !poten_btn_flag && (millis() - poten_btn_timer) > 50) {
+    poten_btn_flag = 1;
+    poten_btn_timer = millis();
     if (DEBUG) Serial.println(F("POTENTIOMETER BTN PRESS"));
-    
+
     if (ls_state) {
-      effect_mode++;
-      if (effect_mode > 10) {
-        effect_mode = 0;
-        }
-      //setEffectMode();
+      encBrightMode = !encBrightMode;
+      modeBlink(encBrightMode ? 2 : 1);  // подтверждение: 1 мигание - цвет, 2 мигания - яркость
     }
-    if (DEBUG) Serial.print(F("EFFECT_MODE: "));
-    if (DEBUG) Serial.println(effect_mode);
-    
+    if (DEBUG) Serial.print(F("ENCODER MODE: "));
+    if (DEBUG) Serial.println(encBrightMode ? F("BRIGHTNESS") : F("COLOR"));
+  }
+  if (!potenBtnState && poten_btn_flag && (millis() - poten_btn_timer) > 50) {
+    poten_btn_flag = 0;
     poten_btn_timer = millis();
   }
 
@@ -483,7 +517,12 @@ void randomBlink() {
 }
 
 void strikeTick() {
-  if ((ACC > STRIKE_THR) && (ACC < STRIKE_S_THR)) {      // если ускорение превысило порог
+  // удар: меч включен, прошёл таймаут после прошлого удара и ускорение изменилось скачком
+  // (без проверки рывка центростремительное ускорение быстрого взмаха давало серию ложных ударов)
+  if (!ls_state || (millis() - strike_timer < STRIKE_COOLDOWN) || (JERK < STRIKE_JERK_THR)) return;
+  if (STRIKE_ACC > STRIKE_THR) strike_timer = millis();
+
+  if ((STRIKE_ACC > STRIKE_THR) && (STRIKE_ACC < STRIKE_S_THR)) {      // если ускорение превысило порог
     if (!HUMmode) noToneAC();                        // выключить трещалку
     nowNumber = random(8);             // взять случайное число
     // читаем название трека из PROGMEM
@@ -491,12 +530,12 @@ void strikeTick() {
     tmrpcm.play(BUFFER);               // воспроизвести звук удара
     strike_flash();
     if (!HUMmode)
-      bzzTimer = millis() + strike_s_time[nowNumber] - FLASH_DELAY;
+      bzzTimer = millis() + (int)pgm_read_word(&strike_s_time[nowNumber]) - FLASH_DELAY;
     else
-      humTimer = millis() - 9000 + strike_s_time[nowNumber] - FLASH_DELAY;
+      humTimer = millis() - 9000 + (int)pgm_read_word(&strike_s_time[nowNumber]) - FLASH_DELAY;
     strike_flag = 1;
   }
-  if (ACC >= STRIKE_S_THR) {           // если ускорение превысило порог
+  if (STRIKE_ACC >= STRIKE_S_THR) {    // если ускорение превысило порог
     if (!HUMmode) noToneAC();                        // выключить трещалку
     nowNumber = random(8);             // взять случайное число
     // читаем название трека из PROGMEM
@@ -504,33 +543,37 @@ void strikeTick() {
     tmrpcm.play(BUFFER);               // воспроизвести звук удара
     strike_flash();
     if (!HUMmode)
-      bzzTimer = millis() + strike_time[nowNumber] - FLASH_DELAY;
+      bzzTimer = millis() + (int)pgm_read_word(&strike_time[nowNumber]) - FLASH_DELAY;
     else
-      humTimer = millis() - 9000 + strike_time[nowNumber] - FLASH_DELAY;
+      humTimer = millis() - 9000 + (int)pgm_read_word(&strike_time[nowNumber]) - FLASH_DELAY;
     strike_flag = 1;
   }
 }
 
 void swingTick() {
+  // один звук на один взмах: новый взмах разрешается только после того, как меч почти остановился
+  // (иначе длинный взмах после окончания звука и возврата гула запускал звук взмаха ещё раз)
+  if (GYR < SWING_RESET_THR) swing_allow = 1;
+
   if (GYR > 80 && (millis() - swing_timeout > 100) && HUMmode) {
     swing_timeout = millis();
-    if (((millis() - swing_timer) > SWING_TIMEOUT) && swing_flag && !strike_flag) {
+    if (((millis() - swing_timer) > SWING_TIMEOUT) && swing_flag && swing_allow && !strike_flag) {
       if (GYR >= SWING_THR) {      // если ускорение превысило порог
         nowNumber = random(5);             // взять случайное число
         // читаем название трека из PROGMEM
         strcpy_P(BUFFER, (char*)pgm_read_word(&(swings[nowNumber])));
         tmrpcm.play(BUFFER);               // воспроизвести звук взмаха
-        humTimer = millis() - 9000 + swing_time[nowNumber];
+        humTimer = millis() - 9000 + (int)pgm_read_word(&swing_time[nowNumber]);
         swing_flag = 0;
         swing_timer = millis();
         swing_allow = 0;
       }
       if ((GYR > SWING_L_THR) && (GYR < SWING_THR)) {
-        nowNumber = random(5);             // взять случайное число
+        nowNumber = random(4);             // взять случайное число (длинных звуков 4: SWL1..SWL4)
         // читаем название трека из PROGMEM
         strcpy_P(BUFFER, (char*)pgm_read_word(&(swings_L[nowNumber])));
         tmrpcm.play(BUFFER);               // воспроизвести звук взмаха
-        humTimer = millis() - 9000 + swing_time_L[nowNumber];
+        humTimer = millis() - 9000 + (int)pgm_read_word(&swing_time_L[nowNumber]);
         swing_flag = 0;
         swing_timer = millis();
         swing_allow = 0;
@@ -545,9 +588,11 @@ void getFreq() {
       accelgyro.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);       // получить показания с IMU
 
       // найти абсолютное значение, разделить на 100
-      gyroX = abs(gx / 100);
-      gyroY = abs(gy / 100);
-      gyroZ = abs(gz / 100);
+      // гироскоп работает в диапазоне +-2000 град/с (при +-250 он упирался в предел на быстром взмахе);
+      // умножение на 8 сохраняет прежний масштаб GYR, так что пороги взмахов не меняются
+      gyroX = abs((long)gx * 8 / 100);
+      gyroY = abs((long)gy * 8 / 100);
+      gyroZ = abs((long)gz * 8 / 100);
       accelX = abs(ax / 100);
       accelY = abs(ay / 100);
       accelZ = abs(az / 100);
@@ -555,8 +600,19 @@ void getFreq() {
       // найти среднеквадратичное (сумма трёх векторов в общем)
       ACC = sq((long)accelX) + sq((long)accelY) + sq((long)accelZ);
       ACC = sqrt(ACC);
+      // рывок: модуль изменения вектора ускорения с прошлого замера, в тех же единицах, что ACC
+      JERK = sq((long)((ax - (long)prev_ax) / 100)) + sq((long)((ay - (long)prev_ay) / 100))
+           + sq((long)((az - (long)prev_az) / 100));
+      JERK = sqrt(JERK);
+      prev_ax = ax; prev_ay = ay; prev_az = az;
       GYR = sq((long)gyroX) + sq((long)gyroY) + sq((long)gyroZ);
       GYR = sqrt((long)GYR);
+      // центростремительное ускорение взмаха w^2*R вычитаем: остаётся то, что дал удар.
+      // Только целые числа: этот код прерывает звук (TMRpcm читает SD в прерывании), лишний стек ломал звук
+      {
+        unsigned long centripetal = GYR * GYR / CENTRIPETAL_DIV;
+        STRIKE_ACC = (ACC > centripetal) ? (ACC - centripetal) : 0;
+      }
       COMPL = ACC + GYR;
       /*
          // отладка работы IMU
@@ -618,7 +674,17 @@ void light_down() {
 void strike_flash() {
   setAll(255, 255, 255);             // цвет клинка белым
   delay(FLASH_DELAY);                // ждать
-  setAll(red, blue, green);          // цвет клинка старым цветом
+  setAll(red, green, blue);          // цвет клинка старым цветом
+}
+
+// подтверждение смены режима энкодера: клинок гаснет count раз
+void modeBlink(byte count) {
+  for (byte i = 0; i < count; i++) {
+    setAll(0, 0, 0);
+    delay(120);
+    setAll(red, green, blue);
+    delay(120);
+  }
 }
 
 // выбор цвета
